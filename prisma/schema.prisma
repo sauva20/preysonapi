@@ -142,3 +142,53 @@ model ProductDiscount {
 
   @@map("product_discount")
 }
+
+model PosShift {
+  id                  Int          @id @default(autoincrement())
+  cashierName         String
+  openedBy            String?
+  closedBy            String?
+  status              String       @default("OPEN")
+  openingCash         Float        @default(0)
+  openingNote         String?      @db.Text
+  closingCash         Float?
+  expectedCash        Float?
+  difference          Float?
+  totalCashSales      Float        @default(0)
+  totalQrisSales      Float        @default(0)
+  totalEcommerceSales Float        @default(0)
+  totalCashIn         Float        @default(0)
+  totalCashOut        Float        @default(0)
+  transactionCount    Int          @default(0)
+  closingNote         String?      @db.Text
+  openedAt            DateTime     @default(now())
+  closedAt            DateTime?
+  cashLogs            PosCashLog[]
+
+  @@map("pos_shift")
+}
+
+model PosCashLog {
+  id        Int      @id @default(autoincrement())
+  shiftId   Int
+  shift     PosShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  type      String
+  amount    Float
+  note      String?  @db.Text
+  createdBy String?
+  createdAt DateTime @default(now())
+
+  @@map("pos_cash_log")
+}
+
+model DeleteAuthCode {
+  id             Int       @id @default(autoincrement())
+  code           String    @unique
+  isUsed         Boolean   @default(false)
+  usedAt         DateTime?
+  usedForOrderId String?
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+
+  @@map("delete_auth_code")
+}

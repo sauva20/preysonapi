@@ -81,7 +81,7 @@ app.use(cors({
   origin: true,
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'X-Delete-Key', 'x-delete-key'],
   optionsSuccessStatus: 200
 }));
 
@@ -1614,15 +1614,92 @@ app.post('/api/orders/:id/cancel', async (req, res) => {
   }
 });
 
+function generateOneTimeDeleteCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let result = '';
+  for (let i = 0; i < 6; i++) {
+    result += chars[crypto.randomInt(0, chars.length)];
+  }
+  return `DEL-${result}`;
+}
+
+app.post('/api/orders/delete-key/generate', async (req, res) => {
+  try {
+    const { passkey, createdBy } = req.body || {};
+    const passkeySetting = await prisma.setting.findUnique({ where: { key: 'owner_delete_passkey' } });
+    const expectedPasskey = String(passkeySetting?.value || process.env.OWNER_DELETE_PASSKEY || '2005').trim();
+
+    if (String(passkey || '').trim() !== expectedPasskey) {
+      return res.status(403).json({ error: 'Passkey owner salah!' });
+    }
+
+    let code = generateOneTimeDeleteCode();
+    let created = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        created = await prisma.deleteAuthCode.create({
+          data: {
+            code,
+            createdBy: createdBy ? String(createdBy).trim() : 'Owner'
+          }
+        });
+        break;
+      } catch (e) {
+        code = generateOneTimeDeleteCode();
+      }
+    }
+
+    if (!created) {
+      return res.status(500).json({ error: 'Gagal membuat kode unik, coba lagi.' });
+    }
+
+    res.status(201).json({
+      code: created.code,
+      createdAt: created.createdAt
+    });
+  } catch (error) {
+    console.error('Error generating delete key:', error);
+    res.status(500).json({ error: 'Gagal membuat Delete Key.' });
+  }
+});
+
 app.delete('/api/orders/:id', async (req, res) => {
   try {
     const orderId = req.params.id;
+    const rawKey = req.headers['x-delete-key'] || req.body?.deleteKey || req.query?.deleteKey || '';
+    const deleteKey = String(rawKey).trim().toUpperCase();
+
+    if (!deleteKey) {
+      return res.status(403).json({ error: 'Kode unik (Delete Key) wajib dimasukkan untuk menghapus transaksi.' });
+    }
+
+    const claim = await prisma.deleteAuthCode.updateMany({
+      where: {
+        code: deleteKey,
+        isUsed: false
+      },
+      data: {
+        isUsed: true,
+        usedAt: new Date(),
+        usedForOrderId: orderId
+      }
+    });
+
+    if (claim.count === 0) {
+      return res.status(403).json({ error: 'Kode unik tidak valid atau sudah pernah dipakai.' });
+    }
+
     const order = await prisma.order.findUnique({
       where: { id: orderId },
       include: { items: true }
     });
 
     if (!order) {
+      // Restore unused key if order wasn't found
+      await prisma.deleteAuthCode.updateMany({
+        where: { code: deleteKey },
+        data: { isUsed: false, usedAt: null, usedForOrderId: null }
+      });
       return res.status(404).json({ error: 'Order not found' });
     }
 
@@ -2168,6 +2245,321 @@ app.delete('/api/activities', (req, res) => {
   } catch (error) {
     console.error('Error clearing activities:', error);
     res.status(500).json({ error: 'Failed to clear activities' });
+  }
+});
+
+// ================= POS SHIFT (BUKA / TUTUP KASIR) =================
+async function computeShiftSummary(shift) {
+  const dateFilter = shift.closedAt
+    ? { gte: shift.openedAt, lte: shift.closedAt }
+    : { gte: shift.openedAt };
+
+  const orders = await prisma.order.findMany({
+    where: {
+      source: 'POS',
+      status: { not: 'Cancelled' },
+      date: dateFilter
+    },
+    select: {
+      id: true,
+      total: true,
+      paymentMethod: true,
+      date: true,
+      items: {
+        select: {
+          productId: true,
+          quantity: true,
+          price: true,
+          size: true,
+          product: {
+            select: {
+              name: true,
+              sku: true
+            }
+          }
+        }
+      }
+    }
+  });
+
+  let totalCashSales = 0;
+  let totalQrisSales = 0;
+  let totalEcommerceSales = 0;
+  let cashCount = 0;
+  let qrisCount = 0;
+  let ecommerceCount = 0;
+  let totalItemsSold = 0;
+
+  const soldItemsMap = new Map();
+
+  for (const ord of orders) {
+    const method = String(ord.paymentMethod || '').toUpperCase();
+    const amount = Number(ord.total) || 0;
+    if (method === 'CASH') {
+      totalCashSales += amount;
+      cashCount += 1;
+    } else if (method === 'QRIS') {
+      totalQrisSales += amount;
+      qrisCount += 1;
+    } else if (method === 'ECOMMERCE') {
+      totalEcommerceSales += amount;
+      ecommerceCount += 1;
+    }
+
+    for (const item of ord.items || []) {
+      const qty = Number(item.quantity) || 0;
+      const price = Number(item.price) || 0;
+      const size = item.size || 'OS';
+      const name = item.product?.name || `Product #${item.productId}`;
+      const sku = item.product?.sku || '';
+      const key = `${item.productId}::${size}::${price}`;
+
+      totalItemsSold += qty;
+
+      if (soldItemsMap.has(key)) {
+        const existing = soldItemsMap.get(key);
+        existing.quantity += qty;
+        existing.total += qty * price;
+      } else {
+        soldItemsMap.set(key, {
+          productId: item.productId,
+          name,
+          sku,
+          size,
+          unitPrice: price,
+          quantity: qty,
+          total: qty * price
+        });
+      }
+    }
+  }
+
+  const soldItems = Array.from(soldItemsMap.values()).sort((a, b) => b.quantity - a.quantity || b.total - a.total);
+
+  const cashLogs = shift.cashLogs || [];
+  let totalCashIn = 0;
+  let totalCashOut = 0;
+  for (const log of cashLogs) {
+    const amount = Number(log.amount) || 0;
+    if (String(log.type).toUpperCase() === 'IN') totalCashIn += amount;
+    else totalCashOut += amount;
+  }
+
+  const openingCash = Number(shift.openingCash) || 0;
+  const expectedCash = openingCash + totalCashSales + totalCashIn - totalCashOut;
+
+  return {
+    totalCashSales,
+    totalQrisSales,
+    totalEcommerceSales,
+    cashCount,
+    qrisCount,
+    ecommerceCount,
+    totalAllSales: totalCashSales + totalQrisSales + totalEcommerceSales,
+    totalCashIn,
+    totalCashOut,
+    transactionCount: orders.length,
+    totalItemsSold,
+    soldItems,
+    expectedCash
+  };
+}
+
+app.get('/api/pos/shifts/current', async (req, res) => {
+  try {
+    const activeShift = await prisma.posShift.findFirst({
+      where: { status: 'OPEN' },
+      orderBy: { openedAt: 'desc' },
+      include: {
+        cashLogs: { orderBy: { createdAt: 'desc' } }
+      }
+    });
+
+    if (!activeShift) {
+      return res.json({ shift: null });
+    }
+
+    const summary = await computeShiftSummary(activeShift);
+    res.json({ shift: { ...activeShift, summary } });
+  } catch (error) {
+    console.error('Error fetching current POS shift:', error);
+    res.status(500).json({ error: 'Failed to fetch current POS shift' });
+  }
+});
+
+app.get('/api/pos/shifts', async (req, res) => {
+  try {
+    const shifts = await prisma.posShift.findMany({
+      orderBy: { openedAt: 'desc' },
+      take: 50,
+      include: {
+        cashLogs: { orderBy: { createdAt: 'desc' } }
+      }
+    });
+    res.json(shifts);
+  } catch (error) {
+    console.error('Error fetching POS shifts:', error);
+    res.status(500).json({ error: 'Failed to fetch POS shifts' });
+  }
+});
+
+app.get('/api/pos/shifts/:id', async (req, res) => {
+  try {
+    const shiftId = parseInt(req.params.id, 10);
+    if (!shiftId || isNaN(shiftId)) {
+      return res.status(400).json({ error: 'Invalid shift ID' });
+    }
+
+    const shift = await prisma.posShift.findUnique({
+      where: { id: shiftId },
+      include: {
+        cashLogs: { orderBy: { createdAt: 'desc' } }
+      }
+    });
+    if (!shift) {
+      return res.status(404).json({ error: 'Shift tidak ditemukan.' });
+    }
+
+    const summary = await computeShiftSummary(shift);
+    res.json({ shift: { ...shift, summary } });
+  } catch (error) {
+    console.error('Error fetching POS shift detail:', error);
+    res.status(500).json({ error: 'Failed to fetch POS shift detail' });
+  }
+});
+
+app.post('/api/pos/shifts/open', async (req, res) => {
+  try {
+    const { cashierName, openingCash, openingNote, openedBy } = req.body;
+    const trimmedName = String(cashierName || '').trim();
+    if (!trimmedName) {
+      return res.status(400).json({ error: 'Nama kasir wajib diisi.' });
+    }
+
+    const existingOpen = await prisma.posShift.findFirst({
+      where: { status: 'OPEN' },
+      include: { cashLogs: { orderBy: { createdAt: 'desc' } } }
+    });
+    if (existingOpen) {
+      const summary = await computeShiftSummary(existingOpen);
+      return res.status(409).json({
+        error: 'Masih ada shift kasir yang aktif. Tutup shift sebelumnya terlebih dahulu.',
+        shift: { ...existingOpen, summary }
+      });
+    }
+
+    const newShift = await prisma.posShift.create({
+      data: {
+        cashierName: trimmedName,
+        openedBy: openedBy || trimmedName,
+        openingCash: Math.max(0, Number(openingCash) || 0),
+        openingNote: openingNote ? String(openingNote).trim() : null,
+        status: 'OPEN'
+      },
+      include: { cashLogs: true }
+    });
+
+    const summary = await computeShiftSummary(newShift);
+    res.status(201).json({ shift: { ...newShift, summary } });
+  } catch (error) {
+    console.error('Error opening POS shift:', error);
+    res.status(500).json({ error: 'Failed to open POS shift' });
+  }
+});
+
+app.post('/api/pos/shifts/:id/cash-log', async (req, res) => {
+  try {
+    const shiftId = parseInt(req.params.id, 10);
+    const { type, amount, note, createdBy } = req.body;
+    const normalizedType = String(type || '').toUpperCase();
+    const numAmount = Number(amount);
+
+    if (!shiftId || isNaN(shiftId)) {
+      return res.status(400).json({ error: 'Invalid shift ID' });
+    }
+    if (normalizedType !== 'IN' && normalizedType !== 'OUT') {
+      return res.status(400).json({ error: 'Tipe kas harus IN atau OUT.' });
+    }
+    if (!numAmount || numAmount <= 0) {
+      return res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
+    }
+
+    const shift = await prisma.posShift.findUnique({ where: { id: shiftId } });
+    if (!shift || shift.status !== 'OPEN') {
+      return res.status(400).json({ error: 'Shift tidak ditemukan atau sudah ditutup.' });
+    }
+
+    await prisma.posCashLog.create({
+      data: {
+        shiftId,
+        type: normalizedType,
+        amount: numAmount,
+        note: note ? String(note).trim() : null,
+        createdBy: createdBy || shift.cashierName
+      }
+    });
+
+    const updatedShift = await prisma.posShift.findUnique({
+      where: { id: shiftId },
+      include: { cashLogs: { orderBy: { createdAt: 'desc' } } }
+    });
+    const summary = await computeShiftSummary(updatedShift);
+    res.json({ shift: { ...updatedShift, summary } });
+  } catch (error) {
+    console.error('Error creating POS cash log:', error);
+    res.status(500).json({ error: 'Failed to save cash log' });
+  }
+});
+
+app.post('/api/pos/shifts/:id/close', async (req, res) => {
+  try {
+    const shiftId = parseInt(req.params.id, 10);
+    const { closingCash, closingNote, closedBy } = req.body;
+
+    if (!shiftId || isNaN(shiftId)) {
+      return res.status(400).json({ error: 'Invalid shift ID' });
+    }
+
+    const shift = await prisma.posShift.findUnique({
+      where: { id: shiftId },
+      include: { cashLogs: { orderBy: { createdAt: 'desc' } } }
+    });
+    if (!shift) {
+      return res.status(404).json({ error: 'Shift tidak ditemukan.' });
+    }
+    if (shift.status === 'CLOSED') {
+      return res.status(400).json({ error: 'Shift sudah ditutup sebelumnya.' });
+    }
+
+    const closedAt = new Date();
+    const summary = await computeShiftSummary({ ...shift, closedAt });
+    const actualCash = Math.max(0, Number(closingCash) || 0);
+    const difference = actualCash - summary.expectedCash;
+
+    const closedShift = await prisma.posShift.update({
+      where: { id: shiftId },
+      data: {
+        status: 'CLOSED',
+        closedAt,
+        closedBy: closedBy || shift.cashierName,
+        closingCash: actualCash,
+        expectedCash: summary.expectedCash,
+        difference,
+        totalCashSales: summary.totalCashSales,
+        totalQrisSales: summary.totalQrisSales,
+        totalEcommerceSales: summary.totalEcommerceSales,
+        totalCashIn: summary.totalCashIn,
+        totalCashOut: summary.totalCashOut,
+        transactionCount: summary.transactionCount,
+        closingNote: closingNote ? String(closingNote).trim() : null
+      },
+      include: { cashLogs: { orderBy: { createdAt: 'desc' } } }
+    });
+
+    res.json({ shift: { ...closedShift, summary } });
+  } catch (error) {
+    console.error('Error closing POS shift:', error);
+    res.status(500).json({ error: 'Failed to close POS shift' });
   }
 });
 
